@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 CHINA = ZoneInfo("Asia/Shanghai")
 REMOTE = "https://github.com/v-yutianran/wucai-to-snapnote.git"
-SKILL_SCRIPT = Path.home() / ".agents/skills/wucai/scripts/wucai_api.py"
+WUCAI_HIGHLIGHTS_URL = "https://api.wucai.site/apix/openapi/aiagent/list_highlights"
 
 
 class BackupError(Exception):
@@ -302,18 +302,19 @@ def fetch_highlights(call):
         cursor = next_cursor
 
 
-def rpc(endpoint, token, name, arguments):
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
+
+def rpc(endpoint, token, name, arguments):
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                "params": {"name": f"snapnote.{name}", "arguments": arguments}}
     request = urllib.request.Request(endpoint, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                                      headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
                                               "Accept": "application/json"}, method="POST")
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as response:
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=15) as response:
             data = json.load(response)
         if not isinstance(data, dict) or data.get("jsonrpc") != "2.0" or data.get("id") != 1 or data.get("error"):
             raise ValueError()
@@ -328,17 +329,27 @@ def rpc(endpoint, token, name, arguments):
         raise BackupError(f"Snapnote {name} 请求或响应无效；已发出的创建请求需核对") from None
 
 
-def skill_page(params, token, script=SKILL_SCRIPT):
-    env = dict(os.environ, WUCAI_API_TOKEN=token, WUCAI_REGION="cn")
+def wucai_page(params, token, endpoint=None):
+    endpoint = WUCAI_HIGHLIGHTS_URL if endpoint is None else endpoint
+    request = urllib.request.Request(
+        endpoint,
+        data=json.dumps(params, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Authorization": token,
+            "X-Client-ID": "56",
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": "WuCai-OpenClaw-Agent/1.1",
+        },
+        method="POST",
+    )
     try:
-        result = subprocess.run([sys.executable, str(script), "list_highlights"], input=json.dumps(params),
-                                env=env, capture_output=True, text=True, timeout=25, check=True)
-        data = json.loads(result.stdout)
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=15) as response:
+            data = json.load(response)
         if not isinstance(data, dict) or data.get("code") != 1 or not isinstance(data.get("data"), dict):
             raise ValueError()
         return data["data"]
-    except (OSError, ValueError, subprocess.SubprocessError):
-        raise BackupError("五彩 Skill 请求失败，请核对 WUCAI_TOKEN、中国区账号及网络") from None
+    except (OSError, ValueError, UnicodeError):
+        raise BackupError("五彩 API 请求失败，请核对 WUCAI_TOKEN、中国区账号及网络") from None
 
 
 def git(root, *arguments):
@@ -465,8 +476,6 @@ def main(argv=None, root=None):
     root = Path(root or Path(__file__).resolve().parent)
     try:
         wucai, endpoint, token = settings(os.environ)
-        if not SKILL_SCRIPT.is_file():
-            raise BackupError("未找到本机五彩 Skill：请先安装 wucai Skill")
         call = lambda name, body: rpc(endpoint, token, name, body)
         lock = contextlib.nullcontext() if args.dry_run else run_lock(root)
         with lock:
@@ -478,7 +487,7 @@ def main(argv=None, root=None):
             if profile.get("service_key") != "snapnote.data_source" or profile.get("service_version") != "v1alpha1":
                 raise BackupError("Snapnote 服务契约不匹配，本脚本仅支持 v1alpha1 JSON HTTP 接口")
             property_missing = ensure_source_property(call, args.dry_run)
-            highlights = fetch_highlights(lambda params: skill_page(params, wucai, SKILL_SCRIPT))
+            highlights = fetch_highlights(lambda params: wucai_page(params, wucai))
             # 在任何创建请求之前校验本次全部正文，避免坏数据导致部分写入。
             for item in highlights:
                 note_payload(item, "cn")

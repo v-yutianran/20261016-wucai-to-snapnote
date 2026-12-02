@@ -6,7 +6,7 @@
 
 需要 macOS / Linux、Python 3.11+、Git，以及可用的 GitHub Git 认证。只用 Python 标准库，无需安装 Python 包。
 
-本机需要已有五彩 Skill：`~/.agents/skills/wucai/scripts/wucai_api.py`。脚本复用其请求入口，固定对接中国区 `cn`。
+脚本内置五彩开放接口请求（固定对接中国区 `https://api.wucai.site`），不依赖外部五彩 Skill 文件。
 
 环境变量：
 

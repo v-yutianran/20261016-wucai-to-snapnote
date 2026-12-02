@@ -324,15 +324,47 @@ class HttpAndBoundaryTests(unittest.TestCase):
             server.server_close()
             thread.join()
 
-    def test_skill_receives_only_the_new_environment_token_via_child_environment(self):
-        with tempfile.TemporaryDirectory() as directory:
-            script = Path(directory) / "skill.py"
-            script.write_text("import os,json,sys\np=json.load(sys.stdin)\nassert p['range']=='7d'\n"
-                              "assert os.environ['WUCAI_API_TOKEN']=='wct-synthetic-token'\n"
-                              "print(json.dumps({'code':1,'data':{'highlights':[],'next_cursor':''}}))\n")
-            with patch.dict(os.environ, {"WUCAI_API_TOKEN": "legacy-must-not-win"}):
-                data = backup.skill_page({"range": "7d"}, "wct-synthetic-token", script)
+    def test_builtin_wucai_http_sends_token_headers_and_hides_server_errors(self):
+        replies = [
+            (200, {"code": 1, "data": {"highlights": [], "next_cursor": ""}}),
+            (200, {"code": 10010, "message": "DO-NOT-LOG-WUCAI-SECRET"}),
+            (302, {}),
+        ]
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                test.assertEqual(self.headers["Authorization"], "wct-synthetic-token")
+                test.assertEqual(self.headers["X-Client-ID"], "56")
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                test.assertEqual(payload["range"], "7d")
+                status, body = replies.pop(0)
+                self.send_response(status)
+                if status == 302:
+                    self.send_header("Location", "https://attacker.invalid/")
+                self.end_headers()
+                if status == 200:
+                    self.wfile.write(json.dumps(body).encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/apix/openapi/aiagent/list_highlights"
+            data = backup.wucai_page({"range": "7d"}, "wct-synthetic-token", url)
             self.assertEqual(data, {"highlights": [], "next_cursor": ""})
+            for _ in range(2):
+                with self.assertRaises(backup.BackupError) as error:
+                    backup.wucai_page({"range": "7d"}, "wct-synthetic-token", url)
+                self.assertNotIn("DO-NOT-LOG-WUCAI-SECRET", str(error.exception))
+                self.assertNotIn("wct-synthetic-token", str(error.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
 
     def test_atomic_write_failure_preserves_previous_records_and_running_lock_blocks_second_process(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -445,11 +477,22 @@ class GitSyncTests(unittest.TestCase):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                name, args = req["params"]["name"].split(".")[-1], req["params"]["arguments"]
-                content = {"service_key": "snapnote.data_source", "service_version": "v1alpha1"} if name == "service_profile" else remote(name, args)
+                if self.path == "/wucai":
+                    assert self.headers["Authorization"] == "wct-synthetic-token"
+                    data = ({"highlights": [{"h_id": 1, "content": "合成正文"}], "next_cursor": "next"}
+                            if not req["cursor"] else
+                            {"highlights": [{"h_id": 1}, {"h_id": 2, "annonation": "合成批注",
+                                                          "image_url": "https://example.org/photo.png"}],
+                             "next_cursor": ""})
+                    body = {"code": 1, "data": data}
+                else:
+                    name, args = req["params"]["name"].split(".")[-1], req["params"]["arguments"]
+                    content = ({"service_key": "snapnote.data_source", "service_version": "v1alpha1"}
+                               if name == "service_profile" else remote(name, args))
+                    body = {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": content}}
                 self.send_response(200)
                 self.end_headers()
-                self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": content}}).encode())
+                self.wfile.write(json.dumps(body).encode())
 
             def log_message(self, *args):
                 pass
@@ -459,14 +502,10 @@ class GitSyncTests(unittest.TestCase):
         thread.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        script = Path(self.temporary.name) / "fake_skill.py"
-        script.write_text("import json,sys,os\np=json.load(sys.stdin)\nassert os.environ['WUCAI_API_TOKEN']=='wct-synthetic-token'\n"
-                          "data={'highlights':[{'h_id':1,'content':'合成正文'}],'next_cursor':'next'} if not p['cursor'] else "
-                          "{'highlights':[{'h_id':1},{'h_id':2,'annonation':'合成批注','image_url':'https://example.org/photo.png'}],'next_cursor':''}\n"
-                          "print(json.dumps({'code':1,'data':data}))\n")
         env = {"WUCAI_TOKEN": "wct-synthetic-token", "SNAPNOTE_MCP_TOKEN": "synthetic-snapnote-token",
                "SNAPNOTE_MCP_URL": f"http://127.0.0.1:{server.server_port}/mcp"}
-        with patch.dict(os.environ, env), patch("backup.SKILL_SCRIPT", script), patch("backup.REMOTE", str(self.remote)):
+        wucai_url = f"http://127.0.0.1:{server.server_port}/wucai"
+        with patch.dict(os.environ, env), patch("backup.WUCAI_HIGHLIGHTS_URL", wucai_url), patch("backup.REMOTE", str(self.remote)):
             head = self.command(self.root, "git", "rev-parse", "HEAD")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
